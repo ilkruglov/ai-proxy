@@ -7,6 +7,7 @@ import { proxy } from "hono/proxy"
 import { bodyLimit } from "hono/body-limit"
 import { lookup } from "node:dns/promises"
 import { isIP } from "node:net"
+import { authenticatedWebSocketUrl } from "./ws-auth"
 
 const app = new Hono()
 
@@ -45,9 +46,32 @@ app.use(async (c, next) => {
 
 const fetchWithTimeout = async (
   url: string,
-  { timeout, ...options }: RequestInit & { timeout: number },
+  {
+    timeout,
+    maxBodyBytes,
+    ...options
+  }: RequestInit & { timeout: number; maxBodyBytes: number },
 ) => {
   const controller = new AbortController()
+  let bodyTooLarge = false
+  let bytes = 0
+  // Count incrementally with backpressure; large audio is never buffered here.
+  const body =
+    options.body instanceof ReadableStream
+      ? options.body.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, stream) {
+              bytes += chunk.byteLength
+              if (bytes > maxBodyBytes) {
+                bodyTooLarge = true
+                stream.error(new Error("Payload Too Large"))
+                return
+              }
+              stream.enqueue(chunk)
+            },
+          }),
+        )
+      : options.body
 
   const timeoutId = setTimeout(() => {
     controller.abort()
@@ -56,6 +80,7 @@ const fetchWithTimeout = async (
   try {
     const res = await proxy(url, {
       ...options,
+      body,
       signal: controller.signal,
       // pass redirects through to the client instead of following them
       // (following crashes undici on streamed request bodies and breaks
@@ -68,6 +93,7 @@ const fetchWithTimeout = async (
     return res
   } catch (error) {
     clearTimeout(timeoutId)
+    if (bodyTooLarge) return new Response("Payload Too Large", { status: 413 })
     if (controller.signal.aborted) {
       return new Response("Request timeout", {
         status: 504,
@@ -93,16 +119,28 @@ const fetchWithTimeout = async (
 
 const DEFAULT_TIMEOUT = 60000
 
-// cap the proxied request body to avoid memory/bandwidth exhaustion; generous
-// by default so base64 images / audio for the media providers still go through
-const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 100 * 1024 * 1024)
+const bodyLimitFor = (path: string): number => {
+  const elevenLabs = proxies.some(
+    (p) => p.elevenLabs && path.startsWith(`/${p.pathSegment}/`),
+  )
+  // Explicit global limits still apply unless the ElevenLabs override is set.
+  const configured = elevenLabs
+    ? (process.env.ELEVENLABS_MAX_BODY_BYTES ?? process.env.MAX_BODY_BYTES)
+    : process.env.MAX_BODY_BYTES
+  const limit = Number(
+    configured ?? (elevenLabs ? 5 * 1024 ** 3 : 100 * 1024 ** 2),
+  )
+  if (!Number.isSafeInteger(limit) || limit <= 0)
+    throw new Error("Body limits must be positive integer byte counts")
+  return limit
+}
 
-app.use(
-  bodyLimit({
-    maxSize: MAX_BODY_BYTES,
-    onError: (c) => c.text("Payload Too Large", 413),
-  }),
-)
+app.use(async (c, next) => {
+  if (Number(c.req.header("content-length")) > bodyLimitFor(c.req.path)) {
+    return c.text("Payload Too Large", 413)
+  }
+  await next()
+})
 
 // Is an IP literal in a loopback / private / link-local / reserved range?
 const isPrivateIp = (ip: string): boolean => {
@@ -169,9 +207,26 @@ export const isForwardableHeader = (name: string) => {
 // from the target (incl. port for non-default ports).
 const buildForwardHeaders = (incoming: Headers, target: URL) => {
   const headers = new Headers()
+  // These describe the client-to-proxy connection, not the upstream request.
+  // Keep this HTTP-only: WebSocket handshakes need Connection and Upgrade.
+  const hopHeaders = new Set([
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    ...(incoming.get("connection") || "")
+      .toLowerCase()
+      .split(",")
+      .map((v) => v.trim()),
+  ])
   headers.set("host", target.host)
   incoming.forEach((value, key) => {
-    if (isForwardableHeader(key)) {
+    if (isForwardableHeader(key) && !hopHeaders.has(key.toLowerCase())) {
       headers.set(key, value)
     }
   })
@@ -184,6 +239,7 @@ export const proxies: {
   orHostname?: string
   // for upstreams that hold the connection open until generation completes
   timeout?: number
+  elevenLabs?: boolean
 }[] = [
   {
     pathSegment: "generativelanguage",
@@ -277,17 +333,26 @@ export const proxies: {
   },
   {
     pathSegment: "elevenlabs",
+    elevenLabs: true,
     target: "https://api.elevenlabs.io",
     timeout: 300000,
   },
   {
     pathSegment: "elevenlabs-eu",
+    elevenLabs: true,
     target: "https://api.eu.residency.elevenlabs.io",
     timeout: 300000,
   },
   {
     pathSegment: "elevenlabs-in",
+    elevenLabs: true,
     target: "https://api.in.residency.elevenlabs.io",
+    timeout: 300000,
+  },
+  {
+    pathSegment: "elevenlabs-sg",
+    elevenLabs: true,
+    target: "https://api.sg.residency.elevenlabs.io",
     timeout: 300000,
   },
 ]
@@ -328,6 +393,33 @@ if (process.env.EXTRA_PROXIES) {
 }
 
 app.post(
+  "/ws-ticket",
+  bodyLimit({ maxSize: 16 * 1024 }),
+  zValidator("json", z.object({ path: z.string().max(8192) })),
+  (c) => {
+    const { path } = c.req.valid("json")
+    if (!URL.canParse(path, "http://localhost"))
+      return c.text("Invalid provider path", 400)
+    const url = new URL(path, "http://localhost")
+    // Only canonical local provider paths. Reject absolute URLs, fragments,
+    // normalization tricks and existing tickets before signing anything.
+    if (
+      path !== url.pathname + url.search ||
+      url.hash ||
+      url.searchParams.has("proxy_ticket") ||
+      !proxies.some((p) => url.pathname.startsWith(`/${p.pathSegment}/`))
+    ) {
+      return c.text("Expected a local provider path without a ticket", 400)
+    }
+    c.header("Cache-Control", "no-store")
+    return c.json({
+      url: authenticatedWebSocketUrl(new URL(c.req.url), path),
+      expires_in: process.env.PROXY_AUTH_TOKEN ? 60 : null,
+    })
+  },
+)
+
+app.post(
   "/custom-model-proxy",
   zValidator(
     "query",
@@ -354,6 +446,7 @@ app.post(
       body: c.req.raw.body,
       headers: buildForwardHeaders(c.req.raw.headers, target),
       timeout: DEFAULT_TIMEOUT,
+      maxBodyBytes: bodyLimitFor(c.req.path),
     })
 
     return new Response(res.body, {
@@ -388,7 +481,62 @@ app.use(async (c, next) => {
       headers,
       body: c.req.raw.body,
       timeout: proxy.timeout ?? DEFAULT_TIMEOUT,
+      maxBodyBytes: bodyLimitFor(c.req.path),
     })
+
+    if (
+      proxy.elevenLabs &&
+      c.req.method === "GET" &&
+      res.ok &&
+      url.pathname ===
+        `/${proxy.pathSegment}/v1/convai/conversation/get-signed-url`
+    ) {
+      let data: Record<string, unknown>
+      try {
+        data = await res.json()
+      } catch {
+        return c.text("Invalid upstream signed URL response", 502)
+      }
+      if (
+        !data ||
+        typeof data.signed_url !== "string" ||
+        !URL.canParse(data.signed_url)
+      ) {
+        return c.text("Invalid upstream signed URL response", 502)
+      }
+      {
+        const signed = new URL(data.signed_url)
+        const allowedHosts = [
+          "api.elevenlabs.io",
+          "api.eu.residency.elevenlabs.io",
+          "api.in.residency.elevenlabs.io",
+          "api.sg.residency.elevenlabs.io",
+        ]
+        if (
+          signed.protocol !== "wss:" ||
+          !allowedHosts.includes(signed.host) ||
+          signed.username ||
+          signed.password ||
+          signed.pathname !== "/v1/convai/conversation" ||
+          signed.hash ||
+          signed.searchParams.has("proxy_ticket")
+        ) {
+          return c.text("Invalid upstream signed URL", 502)
+        }
+        data.signed_url = authenticatedWebSocketUrl(
+          url,
+          `/${proxy.pathSegment}${signed.pathname}${signed.search}`,
+        )
+      }
+      const responseHeaders = new Headers(res.headers)
+      responseHeaders.delete("content-length")
+      responseHeaders.delete("etag")
+      responseHeaders.set("cache-control", "no-store")
+      return new Response(JSON.stringify(data), {
+        status: res.status,
+        headers: responseHeaders,
+      })
+    }
 
     return new Response(res.body, {
       headers: res.headers,

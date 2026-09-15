@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import {
   connect as netConnect,
   createServer as createNetServer,
@@ -6,6 +6,7 @@ import {
   type AddressInfo,
 } from "node:net"
 import { connectUpstream } from "../ws"
+import { createWsTicket } from "../ws-auth"
 
 // Bun's node:http compat fires "upgrade" but the raw socket does not
 // deliver writes, so the passthrough is tested e2e against the real
@@ -26,6 +27,7 @@ let proxyPort: number
 let authedPort: number
 let upstreamHeaders: Record<string, string> = {}
 let upstreamPath = ""
+let upstreamSearch = ""
 
 const listen = (server: NetServer): Promise<number> =>
   new Promise((resolve) =>
@@ -53,6 +55,11 @@ const spawnServer = async (
       PORT: String(port),
       EXTRA_PROXIES: JSON.stringify([
         { pathSegment: "test-ws", target: `http://127.0.0.1:${upstream.port}` },
+        {
+          pathSegment: "test-elevenlabs",
+          target: `http://127.0.0.1:${upstream.port}`,
+          elevenLabs: true,
+        },
         {
           pathSegment: "test-ws-base",
           target: `http://127.0.0.1:${upstream.port}/base`,
@@ -174,12 +181,25 @@ beforeAll(async () => {
   upstream = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(req, server) {
+    async fetch(req, server) {
       upstreamHeaders = {}
       req.headers.forEach((value, key) => {
         upstreamHeaders[key] = value
       })
       upstreamPath = new URL(req.url).pathname
+      upstreamSearch = new URL(req.url).search
+      if (upstreamPath === "/v1/convai/conversation/get-signed-url") {
+        return Response.json({
+          signed_url:
+            "wss://api.elevenlabs.io/v1/convai/conversation?agent_id=test&conversation_signature=A%2fB%2BC%3D",
+        })
+      }
+      if (upstreamPath === "/upload") {
+        return Response.json({
+          body: await req.text(),
+          headers: upstreamHeaders,
+        })
+      }
       if (server.upgrade(req)) return undefined as unknown as Response
       return new Response("not a websocket", { status: 426 })
     },
@@ -306,6 +326,29 @@ describe("EXTRA_PROXIES validation", () => {
 })
 
 describe("resource limits (e2e)", () => {
+  test("forwards chunked multipart and removes connection-specific headers", async () => {
+    const body =
+      '--audit\r\nContent-Disposition: form-data; name="model_id"\r\n\r\nscribe_v2\r\n--audit--\r\n'
+    const response = await rawRequest(
+      proxyPort,
+      `POST /test-ws/upload HTTP/1.1\r\nhost: localhost\r\nconnection: close, x-hop\r\nx-hop: internal\r\nproxy-authorization: Basic private\r\ntransfer-encoding: chunked\r\ncontent-type: multipart/form-data; boundary=audit\r\n\r\n${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n0\r\n\r\n`,
+    )
+    expect(response).toStartWith("HTTP/1.1 200")
+    expect(response).toContain("scribe_v2")
+    expect(response).not.toContain("internal")
+    expect(response).not.toContain("Basic private")
+  })
+
+  test("returns 413 for oversized chunked uploads", async () => {
+    const server = await spawnServer({ MAX_BODY_BYTES: "8" })
+    servers.push(server)
+    const response = await rawRequest(
+      server.port,
+      "POST /test-ws/upload HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+    )
+    expect(response).toStartWith("HTTP/1.1 413")
+  })
+
   test("rejects bodies over MAX_BODY_BYTES with 413", async () => {
     const server = await spawnServer({ MAX_BODY_BYTES: "1000" })
     servers.push(server)
@@ -337,6 +380,113 @@ describe("resource limits (e2e)", () => {
 })
 
 describe("PROXY_AUTH_TOKEN gate on upgrades (e2e)", () => {
+  test("ElevenLabs signed URL connects end to end with browser credentials", async () => {
+    const response = await fetch(
+      `http://127.0.0.1:${authedPort}/test-elevenlabs/v1/convai/conversation/get-signed-url`,
+      { headers: { "x-proxy-token": "s3cret" } },
+    )
+    expect(response.status).toBe(200)
+    const { signed_url } = await response.json()
+    expect(await wsEcho(signed_url, "agent-audio")).toBe("agent-audio")
+    expect(upstreamPath).toBe("/v1/convai/conversation")
+    expect(upstreamSearch).toBe(
+      "?agent_id=test&conversation_signature=A%2fB%2BC%3D",
+    )
+  })
+
+  test("rejects expired, tampered and duplicated tickets", async () => {
+    const saved = process.env.PROXY_AUTH_TOKEN
+    process.env.PROXY_AUTH_TOKEN = "s3cret"
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() - 61_000)
+    let expired: string
+    try {
+      expired = createWsTicket("/test-ws/")
+    } finally {
+      clock.mockRestore()
+      if (saved === undefined) delete process.env.PROXY_AUTH_TOKEN
+      else process.env.PROXY_AUTH_TOKEN = saved
+    }
+    const response = await fetch(`http://127.0.0.1:${authedPort}/ws-ticket`, {
+      method: "POST",
+      headers: {
+        "x-proxy-token": "s3cret",
+        "content-type": "application/json",
+      },
+      body: '{"path":"/test-ws/"}',
+    })
+    const valid = new URL((await response.json()).url).searchParams.get(
+      "proxy_ticket",
+    )!
+    const modified = valid.slice(0, -1) + (valid.endsWith("A") ? "B" : "A")
+    for (const query of [
+      `proxy_ticket=${expired}`,
+      `proxy_ticket=${modified}`,
+      `proxy_ticket=${valid}&proxy_ticket=${valid}`,
+    ]) {
+      expect(
+        await rawRequest(authedPort, upgradePayload(`/test-ws/?${query}`)),
+      ).toStartWith("HTTP/1.1 401")
+    }
+  })
+
+  test("rejects invalid paths before issuing tickets", async () => {
+    for (const path of [
+      "http://",
+      "https://evil.example/test-ws/",
+      "/unknown/",
+      "/test-ws/../test-ws/",
+      "/test-ws/#fragment",
+      "/test-ws/?proxy_ticket=old",
+    ]) {
+      const res = await fetch(`http://127.0.0.1:${authedPort}/ws-ticket`, {
+        method: "POST",
+        headers: {
+          "x-proxy-token": "s3cret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ path }),
+      })
+      expect(res.status).toBe(400)
+    }
+  })
+
+  test("browser ticket connects without headers and is stripped upstream", async () => {
+    const path =
+      "/test-ws/v1/speech-to-text/realtime?token=eleven-token&model_id=scribe_v2_realtime"
+    const response = await fetch(`http://127.0.0.1:${authedPort}/ws-ticket`, {
+      method: "POST",
+      headers: {
+        "x-proxy-token": "s3cret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ path }),
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    const { url } = await response.json()
+    expect(url).not.toContain("s3cret")
+    expect(await wsEcho(url, "browser-auth")).toBe("browser-auth")
+    expect(upstreamSearch).toBe(
+      "?token=eleven-token&model_id=scribe_v2_realtime",
+    )
+    const changed = new URL(url)
+    changed.searchParams.set("model_id", "another-model")
+    const denied = await rawRequest(
+      authedPort,
+      upgradePayload(changed.pathname + changed.search),
+    )
+    expect(denied).toStartWith("HTTP/1.1 401")
+  })
+
+  test("ticket issuance requires proxy authentication", async () => {
+    const res = await fetch(`http://127.0.0.1:${authedPort}/ws-ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"path":"/test-ws/"}',
+    })
+    expect(res.status).toBe(401)
+  })
+
   test("rejects a missing token, accepts the right one", async () => {
     const denied = await rawRequest(authedPort, upgradePayload("/test-ws/"))
     expect(denied).toStartWith("HTTP/1.1 401")

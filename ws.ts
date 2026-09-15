@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http"
 import { connect as netConnect, type Socket } from "node:net"
 import { connect as tlsConnect } from "node:tls"
 import { isForwardableHeader, isAuthorized, proxies } from "./main"
+import { isWsTicketValid, stripWsTicket } from "./ws-auth"
 
 const CONNECT_TIMEOUT = 15000
 
@@ -120,12 +121,20 @@ export const handleUpgrade = async (
 ) => {
   socket.on("error", () => socket.destroy())
 
-  if (!isAuthorized(req.headers["x-proxy-token"])) {
+  const url = new URL(req.url || "/", "http://localhost")
+  const tickets = url.searchParams.getAll("proxy_ticket")
+  stripWsTicket(url)
+  if (
+    !isAuthorized(req.headers["x-proxy-token"]) &&
+    !(
+      tickets.length === 1 &&
+      isWsTicketValid(url.pathname + url.search, tickets[0])
+    )
+  ) {
     socket.end("HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n")
     return
   }
 
-  const url = new URL(req.url || "/", "http://localhost")
   const route = proxies.find((p) =>
     url.pathname.startsWith(`/${p.pathSegment}/`),
   )
